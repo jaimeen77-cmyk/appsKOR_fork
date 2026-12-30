@@ -28,6 +28,12 @@
  * that write test comes first and the reads are left out, so a fresh body module isn't hung by them; blind lights
  * are not read again. find({ force: true }) ("Look again") reads anyway.
  *
+ * Quiet while driving (#360: an XM whose body module answers reads all along, but no write while the car moves): seen when
+ * the writes go unanswered above MOVES_KMH and it still answers a read ('quietDriving', kept by main.js: o.quietDriving).
+ * On such a car a colour is held LONG_S (the most a write can ask for) instead, so it lasts from one stop to the next, and
+ * the writing goes on as soon as the car stands. Nothing is sent while it moves: the first car's colour, held 254 s, went
+ * back to its own within a minute, as our renewal went unanswered (whether that ends it, or moving off does, isn't known). A scene that moves stands still on its last colours meanwhile.
+ *
  *   const l = new Lights({ diag, log }); await l.find();
  *   l.lights -> [{ bus, nad, name, part, x, y, ... }]   l.state -> 'finding' | 'none' | 'car' | 'ours'
  *   l.at(light) -> what the light shows now ({ rgb, bright })     l.rate -> writes a second
@@ -39,6 +45,10 @@ const S = require('./scenes');
 const HOLD_S = 60, RENEW_MS = 40000, MOVE_HOLD_S = 5, MOVE_RENEW_MS = 3000;
 const PAUSE_MS = 10000, FAILS = 4, RELEASE_TRIES = 3;
 const SP21 = '0F28B0';
+const LONG_S = 254, MOVES_KMH = 5, STANDS_KMH = 1, STAND_LOOK_MS = 500;   // quietDriving
+// the reads while the body module is silent (_silent): how many a start, how far apart
+const PROBES = 12, PROBE_MS = 60000;
+const kmh = (v) => (typeof v === 'number' && isFinite(v) ? Math.round(v) + ' km/h' : 'an unknown speed');
 const ALL = 0;                 // NAD 0: every light of the bus
 const AGAIN_MS = 700;          // a still colour's (or a give-back's) writes once more, this long after the last of them
 const HOLD_WAIT_MS = 3000;     // hold(): the longest it waits for a write (or read-back) of ours under way
@@ -78,6 +88,9 @@ class Lights extends EventEmitter {
         this.blind = this.lights.length > 0 && this.lights.every((l) => l.blind);
         this.readFail = false;         // the last find(): reads busy or silent (the kind blind mode is for)
         this.keepColour = !!o.keepColour;   // breathing in two colours: one write a bus that sets the brightness alone
+        this.speed = o.speed || (() => null);       // km/h, for the log (_silent)
+        this.quietDriving = o.quietDriving === true;
+        this._quiet = null; this._probes = 0; this._probeT = null;   // _silent(): since when and at what speed no write is answered
         this._trace = 0; this._traceT = 0;  // writes still to log, and since when (the change they follow)
     }
 
@@ -85,6 +98,36 @@ class Lights extends EventEmitter {
     _remember() {
         this.emit('found', this.lights.map((l) => Object.assign({}, l, { bdc: this.bdc })));
     }
+
+    /**
+     * The writes unanswered (#360: a car whose lights stop with the drive and come back at a red light), for the log only:
+     * the speed, and who still answers a harmless read (22 F150): the body module, the gateway's address, the engine unit.
+     * All silent: the car takes no diagnostics then; the body module alone: only that. In the pause, one read at a time,
+     * PROBES times a start at most and PROBE_MS apart; none once the lights are held (the strobe) or given back.
+     */
+    async _silent() {
+        if (this._probes >= PROBES || this._blocked || (this._probeT !== null && this.now() - this._probeT < PROBE_MS)) return;
+        this._probes++; this._probeT = this.now();
+        const said = [], from = this.speed(); let reads = false;
+        for (const [name, at] of [['body module', this.bdc], ['gateway', 0x10], ['engine unit', 0x12]]) {
+            if (this._stopped || this._blocked || this._holds.size) break;
+            if (at === this.bdc && said.length) continue;
+            let r = null, err = '';
+            try { r = await this.diag.physical(at, 0x22, [0xf1, 0x50], 2000, echo(0x22, [0xf1, 0x50]), { maxRetries: 0 }); } catch (e) { err = String(e && e.message || e); }
+            if (at === this.bdc && r && r[0] === 0x62) reads = true;
+            said.push(name + ' ' + at.toString(16) + ' ' + (r ? (r[0] === 0x62 ? 'answers' : 'refuses (' + (r[2] || 0).toString(16) + ')') : err || 'no answer'));
+        }
+        const q = this._quiet, moved = (v) => typeof v === 'number' && v > MOVES_KMH;
+        if (reads && !this.quietDriving && q && moved(q.speed) && moved(from) && moved(this.speed())) {
+            this.quietDriving = true;
+            this.log.info('lights: this car takes no light writes while driving: colours held ' + LONG_S + ' s from now');
+            this.emit('quietDriving');
+        }
+        this.log.info('lights: silent' + (q ? ' for ' + Math.round((this.now() - q.at) / 1000) + ' s, since ' + kmh(q.speed) : '') + ', now ' + kmh(this.speed()) + (said.length ? ': ' + said.join(', ') : ''));
+    }
+
+    /** A car that takes no light writes while it moves (quietDriving), moving now. */
+    _driving() { const v = this.quietDriving ? this.speed() : null; return typeof v === 'number' && v > MOVES_KMH; }
 
     /** The next TRACE_WRITES writes logged, each with its time since now, what it was and how long it took. */
     _traceFrom() { this._trace = TRACE_WRITES; this._traceT = this.now(); }
@@ -460,7 +503,9 @@ class Lights extends EventEmitter {
         if (this._blocked) return null;
         const now = this.now(), flashing = !!(this._flash && now < this._flash.until + 50), over = !!(this._overs && this._overs.size);
         if (!this.scene && !flashing && !over) return null;
-        const moving = S.moves(this.scene) || flashing || over, renew = moving ? MOVE_RENEW_MS : RENEW_MS, hold = moving ? MOVE_HOLD_S : HOLD_S;
+        const moving = S.moves(this.scene) || flashing || over, renew = moving ? MOVE_RENEW_MS : RENEW_MS,
+            // (not a flash, a turn signal's glow or an open door's light: those are to go again)
+            hold = this.quietDriving && this.scene && !flashing && !over ? LONG_S : moving ? MOVE_HOLD_S : HOLD_S;
         for (let tries = 0; tries < 2; tries++) {
             if (!this._frame || !this._frame.todo.length) {
                 if (this._frame && this._frame.wrote) this._frames.push(now);
@@ -560,13 +605,37 @@ class Lights extends EventEmitter {
             for (;;) {
                 if (this._stopped || this._holds.size) return;
                 const wait = this._pauseTill - this.now();
-                if (wait > 0) { this._timer = setTimeout(() => this._kick(), wait); return; }
+                if (wait > 0) {
+                    // (quietDriving: the car standing again ends the pause)
+                    const v = this.quietDriving ? this.speed() : null, stands = typeof v === 'number' && v <= STANDS_KMH;
+                    if (!stands) this._rolled = true;
+                    if (stands && this._rolled) { this._rolled = false; this._pauseTill = 0; continue; }
+                    this._timer = setTimeout(() => this._kick(), this.quietDriving ? Math.min(wait, STAND_LOOK_MS) : wait);
+                    return;
+                }
                 if (this._cmds.length) {
                     const c = this._cmds.shift();
                     let r = null;
                     try { r = await this.diag.physical(this.bdc, 0x2e, c.data, 1500, echo(0x2e, c.data), { retryBaseMs: 20, maxRetries: 10 }); } catch (e) { r = null; }
                     c.res(r);
                     continue;
+                }
+                if (this._driving()) {
+                    // quietDriving: nothing sent until the car (nearly) stands, then every colour anew (the car may have
+                    // taken its own back meanwhile)
+                    if (!this._waits) {
+                        this._waits = true;
+                        this.error = 'colours change when the car stops';
+                        this.log.info('lights: driving (' + kmh(this.speed()) + '): nothing sent until the car stops');
+                        this.emit('change');
+                    }
+                    this._timer = setTimeout(() => this._kick(), STAND_LOOK_MS);
+                    return;
+                }
+                if (this._waits) {
+                    this._waits = false; this.error = null; this._last.clear(); this._frame = null; this._traceFrom();
+                    this.log.info('lights: slow or standing again (' + kmh(this.speed()) + '): writing');
+                    this.emit('change');
                 }
                 if (this._checkAt && this.now() >= this._checkAt && !this._release.length) { this._checkAt = 0; this._again(); continue; }
                 const w = this._next();
@@ -591,6 +660,8 @@ class Lights extends EventEmitter {
                 }
                 if (reply && reply[0] === 0x6e) {
                     this._fails = 0; this.writes++; this._times.push(this.now());
+                    if (this._quiet && this._quiet.told) this.log.info('lights: answered again after ' + Math.round((this.now() - this._quiet.at) / 1000) + ' s, at ' + kmh(this.speed()));
+                    this._quiet = null;
                     // (a bus given back: once more later; one not taken is not)
                     if (w.off && w.r.bus !== undefined && !w.r.again && this._gave.indexOf(w.r.bus) < 0) this._gave.push(w.r.bus);
                     if (w.off) w.lights.forEach((l) => this._last.delete(l));
@@ -605,11 +676,13 @@ class Lights extends EventEmitter {
                     // within its hold), so a body module that has gone to sleep is not asked again and again
                     if (w.off && (w.r.tries || 0) + 1 < RELEASE_TRIES) this._release.push(Object.assign({}, w.r, { tries: (w.r.tries || 0) + 1 }));
                     this.error = reply ? 'the body module refused (' + (reply[2] || 0).toString(16) + ')' : this.error || 'no answer from the body module';
+                    if (!reply && !this._quiet) this._quiet = { at: sent, speed: this.speed(), told: false };
                     if (++this._fails >= FAILS) {
                         this.log.warn('lights: ' + this.error + ', pausing');
                         this._fails = 0; this._pauseTill = this.now() + PAUSE_MS;
                         this._last.clear();
                         this.emit('change');
+                        if (!reply && !this._blocked) { if (this._quiet) this._quiet.told = true; await this._silent(); }
                     }
                 }
             }
